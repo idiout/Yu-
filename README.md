@@ -1,0 +1,57 @@
+# IR Beam (3DS homebrew)
+
+Record and send infrared from the 3DS IR port, using libctru's `ir:USER` service.
+
+**Status: written but not yet compiled or run on hardware.** The build environment I wrote it in could not reach the devkitPro servers. Expect to tweak the settings below.
+
+## What it does
+
+| Menu item | What happens |
+|---|---|
+| Record IR | Captures the raw byte stream from the IR transceiver, plus the idle time between chunks. B stops and saves to `sdmc:/3ds/irbeam/capNNN.irc`. |
+| Replay a saved capture | Loads a `.irc` and sends the same bytes back out at the same bit rate. |
+| Send NEC code | Builds a standard NEC frame (address, command) for TV, stereo and similar remotes. |
+| Send Sony SIRC-12 | Builds a 12-bit Sony frame, repeated 3 times. |
+| Carrier test | Sends a continuous ~38 kHz burst while A is held. |
+| Settings | Bit-rate value, receive flag, receive chunk size. |
+
+## Hardware limits you should know about
+
+The 3DS IR port is an **IrDA-style serial transceiver** (UART bytes over IR), not a TV-remote sensor or an IR blaster.
+
+- **Sending remote codes (NEC and Sony)** works by faking a carrier. A byte `0x55` at 8N1 alternates every bit, so the LED toggles at half the baud rate. At about 76,000 baud that is about 38 kHz. Marks are sent as `0x55` and spaces as `0xFF`. Timing resolution is one byte time, about 130 µs, which is fine for NEC and Sony.
+- **Recording** can only see what the transceiver and UART hand over. The transceiver has no 38 kHz demodulating filter, so a remote's bursts come through as bytes at whatever bit rate you chose. Replaying them at the same rate often approximates the original, but it is not guaranteed to work. Capturing and replaying 3DS-to-3DS or other IrDA traffic is the most reliable use.
+- The LED is weak and short-range. Hold the 3DS within about 1 m of the target.
+
+## Things to verify on a real console
+
+1. **Bit-rate formula.** I assumed `baud = 4,000,000 / (value + 1)`, so value 51 gives about 76.9 kbaud and a carrier of about 38.5 kHz. This is not confirmed. If it is wrong, change the value in Settings. Check with the Carrier test: a camera can't measure frequency, but a TV or soundbar will only respond to NEC codes when the carrier is close to 38 kHz.
+2. **Seeing the LED.** Most phone cameras show the IR LED as a purple or white glow. Use Carrier test to confirm it transmits.
+3. **Receive flag and chunk size.** The `flag` argument of the receive transfer is undocumented. A transfer completes when `chunk` bytes have arrived, so a short burst may not show up until more data comes. Try a small chunk (8 to 32). If nothing arrives, try flag 1.
+4. **Stopping a recording.** A blocked receive cannot be cancelled directly. The app restarts the IR session to free it. If that fails it says "recv is stuck" and you have to restart the app to record again. Sending still works.
+
+## Build
+
+Needs devkitPro with devkitARM and libctru:
+
+```
+export DEVKITPRO=/opt/devkitpro
+export DEVKITARM=$DEVKITPRO/devkitARM
+make
+```
+
+This produces `irbeam.3dsx`. Copy it to `sdmc:/3ds/` and launch it from the Homebrew Launcher.
+
+### CIA
+
+`make cia` produces `irbeam.cia` (needs `makerom` and `bannertool` on your PATH). `cia/app.rsf` lists the services the app may use, including `ir:USER`; without it the app would fail to start as an installed title. The title ID `0xFF3F9` is arbitrary, so change it if it clashes. Install the CIA with FBI.
+
+With no local toolchain, push this folder to GitHub. `.github/workflows/build.yml` builds it in the official devkitPro container and builds `makerom` and `bannertool` from source, and uploads both the `.3dsx` and the `.cia` as build artifacts.
+
+## Capture file format (`.irc`)
+
+`"IRC1"`, `u8 rate`, `u8 flag`, `u16 count`, then `count` records of `u32 idle_gap_us`, `u16 length`, `length` bytes. All values are little-endian.
+
+## Controls
+
+Up/Down/Left/Right and A/B navigate. L/R change values by larger steps. START quits.

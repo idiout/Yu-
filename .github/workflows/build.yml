@@ -1,0 +1,33 @@
+name: Build 3DSX and CIA
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build 3dsx
+        run: make
+      - name: Build CIA tools (makerom, bannertool)
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends git cmake g++ make
+          git clone --depth 1 https://github.com/3DSGuy/Project_CTR.git /tmp/ctr
+          make -C /tmp/ctr/makerom -j4
+          install -m755 /tmp/ctr/makerom/bin/makerom /usr/local/bin/makerom
+          git clone --depth 1 --recursive https://github.com/carstene1ns/3ds-bannertool.git /tmp/bt
+          cmake -S /tmp/bt -B /tmp/bt/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/bt/build -j4
+          install -m755 /tmp/bt/build/bannertool /usr/local/bin/bannertool
+      - name: Build CIA
+        run: make cia
+      - uses: actions/upload-artifact@v4
+        with:
+          name: irbeam
+          path: |
+            irbeam.3dsx
+            irbeam.cia
