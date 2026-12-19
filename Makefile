@@ -7,17 +7,18 @@ endif
 TOPDIR ?= $(CURDIR)
 include $(DEVKITARM)/3ds_rules
 
+CTRULIB         ?= $(DEVKITPRO)/libctru
 TARGET          := irbeam
 SOURCES         := source
 APP_TITLE       := IR Beam
 APP_DESCRIPTION := Record and send infrared
 APP_AUTHOR      := you
-APP_ICON        := $(LIBCTRU)/default_icon.png
+APP_ICON        := $(CTRULIB)/default_icon.png
 
 ARCH    := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 CFLAGS  := -g -Wall -O2 -mword-relocations -ffunction-sections $(ARCH) \
-           -I$(LIBCTRU)/include -D__3DS__
-LDFLAGS := -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(TARGET).map -L$(LIBCTRU)/lib
+           -I$(CTRULIB)/include -D__3DS__
+LDFLAGS := -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(TARGET).map -L$(CTRULIB)/lib
 LIBS    := -lctru -lm
 
 OBJS := $(patsubst $(SOURCES)/%.c,build/%.o,$(wildcard $(SOURCES)/*.c))
