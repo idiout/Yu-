@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <malloc.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -23,7 +24,8 @@
 #define CAP_DIR      "sdmc:/3ds/irbeam"
 #define BURST_BYTE   0x55         // 8N1 frame = 0101010101 -> carrier at baud/2
 #define IDLE_BYTE    0xFF         // no carrier (one short start-bit blip per byte)
-#define MAX_FILES    32
+#define MAX_FILES    64
+#define NAME_LEN     48
 
 // ---------------------------------------------------------------- state
 
@@ -130,32 +132,89 @@ static void rec_end(void)
 // ---------------------------------------------------------------- capture files
 // "IRC1" | u8 rate | u8 flag | u16 count | count x { u32 gap_us | u16 len | len bytes }
 
-static bool save_cap(char *outname, size_t n)
+static void make_path(char *out, size_t n, const char *file) { snprintf(out, n, "%s/%s", CAP_DIR, file); }
+
+static bool file_exists(const char *file)
+{
+	char p[160];
+	make_path(p, sizeof p, file);
+	FILE *f = fopen(p, "rb");
+	if (f) { fclose(f); return true; }
+	return false;
+}
+
+// Keep letters, digits, space, '_' and '-'; at most 24 characters; never empty.
+static void clean_name(char *dst, const char *src, size_t n)
+{
+	size_t k = 0;
+	for (; *src && k < n - 1 && k < 24; src++)
+		if (isalnum((unsigned char)*src) || *src == ' ' || *src == '_' || *src == '-') dst[k++] = *src;
+	while (k && dst[k - 1] == ' ') k--;
+	dst[k] = 0;
+	char *p = dst;
+	while (*p == ' ') p++;
+	if (p != dst) memmove(dst, p, strlen(p) + 1);
+	if (!dst[0]) snprintf(dst, n, "beam");
+}
+
+// "<name><ext>", or "<name> 2<ext>", "<name> 3<ext>"... if that file already exists.
+static void unique_file(const char *name, const char *ext, char *out, size_t n)
+{
+	snprintf(out, n, "%s%s", name, ext);
+	for (int i = 2; i < 1000 && file_exists(out); i++) snprintf(out, n, "%s %d%s", name, i, ext);
+}
+
+// On-screen keyboard. Returns false if cancelled.
+static bool ask_name(const char *initial, char *out, size_t n)
+{
+	SwkbdState kb;
+	char raw[64] = "";
+	swkbdInit(&kb, SWKBD_TYPE_NORMAL, 2, 24);
+	swkbdSetInitialText(&kb, initial);
+	swkbdSetHintText(&kb, "Name this IR beam");
+	swkbdSetButton(&kb, SWKBD_BUTTON_LEFT, "Cancel", false);
+	swkbdSetButton(&kb, SWKBD_BUTTON_RIGHT, "Save", true);
+	swkbdSetValidation(&kb, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
+	SwkbdButton b = swkbdInputText(&kb, raw, sizeof raw);
+	dirty = true;
+	if (b != SWKBD_BUTTON_RIGHT) return false;
+	clean_name(out, raw, n);
+	return true;
+}
+
+static bool save_cap_as(const char *name, char *outfile, size_t n)
 {
 	u32 cnt = ncaps;
 	if (cnt == 0) return false;
-	for (int i = 0; i < 1000; i++) {
-		char path[160];
-		snprintf(outname, n, "cap%03d.irc", i);
-		snprintf(path, sizeof path, "%s/%s", CAP_DIR, outname);
-		FILE *t = fopen(path, "rb");
-		if (t) { fclose(t); continue; }
-		FILE *f = fopen(path, "wb");
-		if (!f) return false;
-		u16 c16 = (u16)cnt;
-		fwrite("IRC1", 1, 4, f);
-		fputc(g_rate, f);
-		fputc(g_flag, f);
-		fwrite(&c16, 2, 1, f);
-		for (u32 k = 0; k < cnt; k++) {
-			fwrite(&cap_gap[k], 4, 1, f);
-			fwrite(&cap_len[k], 2, 1, f);
-			fwrite(cap_data[k], 1, cap_len[k], f);
-		}
-		fclose(f);
-		return true;
+	char path[160];
+	unique_file(name, ".irc", outfile, n);
+	make_path(path, sizeof path, outfile);
+	FILE *f = fopen(path, "wb");
+	if (!f) return false;
+	u16 c16 = (u16)cnt;
+	fwrite("IRC1", 1, 4, f);
+	fputc(g_rate, f);
+	fputc(g_flag, f);
+	fwrite(&c16, 2, 1, f);
+	for (u32 k = 0; k < cnt; k++) {
+		fwrite(&cap_gap[k], 4, 1, f);
+		fwrite(&cap_len[k], 2, 1, f);
+		fwrite(cap_data[k], 1, cap_len[k], f);
 	}
-	return false;
+	fclose(f);
+	return true;
+}
+
+static bool save_code(bool is_sirc, int addr, int cmd, const char *name, char *outfile, size_t n)
+{
+	char path[160];
+	unique_file(name, ".irk", outfile, n);
+	make_path(path, sizeof path, outfile);
+	FILE *f = fopen(path, "w");
+	if (!f) return false;
+	fprintf(f, "IRK1 %s %d %d\n", is_sirc ? "SIRC" : "NEC", addr, cmd);
+	fclose(f);
+	return true;
 }
 
 static bool load_cap(const char *name)
@@ -182,21 +241,45 @@ static bool load_cap(const char *name)
 	return true;
 }
 
+static bool has_ext(const char *f, const char *ext)
+{
+	size_t l = strlen(f), e = strlen(ext);
+	return l > e && !strcmp(f + l - e, ext);
+}
+
 static int cmp_names(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
 
-static int list_caps(char names[][40], int max)
+// Saved beams: captures (.irc) and remote codes (.irk), sorted by name.
+static int list_lib(char names[][NAME_LEN], int max)
 {
 	DIR *d = opendir(CAP_DIR);
 	if (!d) return 0;
 	int n = 0;
 	struct dirent *e;
 	while (n < max && (e = readdir(d))) {
-		size_t l = strlen(e->d_name);
-		if (l > 4 && l < 39 && !strcmp(e->d_name + l - 4, ".irc")) strcpy(names[n++], e->d_name);
+		if ((has_ext(e->d_name, ".irc") || has_ext(e->d_name, ".irk")) && strlen(e->d_name) < NAME_LEN)
+			strcpy(names[n++], e->d_name);
 	}
 	closedir(d);
-	qsort(names, n, 40, cmp_names);
+	qsort(names, n, NAME_LEN, cmp_names);
 	return n;
+}
+
+// .irk = one line of text: IRK1 <NEC|SIRC> <address> <command>
+static bool load_code(const char *file, bool *is_sirc, int *addr, int *cmd)
+{
+	char path[160], kind[8] = "";
+	make_path(path, sizeof path, file);
+	FILE *f = fopen(path, "r");
+	if (!f) return false;
+	int n = fscanf(f, "IRK1 %7s %d %d", kind, addr, cmd);
+	fclose(f);
+	if (n != 3) return false;
+	*is_sirc = !strcmp(kind, "SIRC");
+	if (!*is_sirc && strcmp(kind, "NEC")) return false;
+	*addr &= *is_sirc ? 31 : 255;
+	*cmd  &= *is_sirc ? 127 : 255;
+	return true;
 }
 
 // ---------------------------------------------------------------- sending
@@ -274,7 +357,7 @@ typedef struct { int field, addr, cmd; } Code;
 
 static const char *menu_items[] = {
 	"Record IR",
-	"Replay a saved capture",
+	"Saved beams (send/rename/delete)",
 	"Send NEC code (TV/stereo remotes)",
 	"Send Sony SIRC-12 code",
 	"Carrier test (point a phone camera at it)",
@@ -329,8 +412,8 @@ int main(void)
 	Screen scr = S_MENU;
 	int sel = 0;
 	Code nec = { 0, 0x00, 0x00 }, sirc = { 0, 1, 0x15 };
-	char names[MAX_FILES][40];
-	int nnames = 0, fsel = 0, setsel = 0;
+	char names[MAX_FILES][NAME_LEN];
+	int nnames = 0, fsel = 0, setsel = 0, del_pending = -1;
 
 	while (aptMainLoop()) {
 		hidScanInput();
@@ -350,10 +433,10 @@ int main(void)
 					rec_begin();
 					if (rec_active) { setstatus("Recording... B = stop & save"); scr = S_RECORD; }
 					break;
-				case 1:
-					nnames = list_caps(names, MAX_FILES); fsel = 0;
-					setstatus(nnames ? "A = load & send" : "No captures in " CAP_DIR);
-					scr = S_REPLAY; break;
+					case 1:
+						nnames = list_lib(names, MAX_FILES); fsel = 0; del_pending = -1;
+						setstatus(nnames ? "A = send, X = rename, Y = delete" : "Nothing saved yet in " CAP_DIR);
+						scr = S_REPLAY; break;
 				case 2: scr = S_NEC;  setstatus("Edit the code, A = send"); break;
 				case 3: scr = S_SIRC; setstatus("Edit the code, A = send"); break;
 				case 4:
@@ -370,30 +453,70 @@ int main(void)
 				rec_end();
 				if (recv_stuck) setstatus("Stopped, but recv is still pending.");
 				else if (ncaps == 0) setstatus("Nothing was captured.");
-				else {
-					char nm[40];
-					if (save_cap(nm, sizeof nm)) setstatus("Saved %lu bytes to %s", (unsigned long)cap_bytes, nm);
-					else setstatus("Could not save to " CAP_DIR);
-				}
+					else {
+						char def[40], name[40], fn[NAME_LEN], t[NAME_LEN];
+						for (int i = 1; i < 1000; i++) {
+							snprintf(def, sizeof def, "Beam %d", i);
+							snprintf(t, sizeof t, "%s.irc", def);
+							if (!file_exists(t)) break;
+						}
+						if (!ask_name(def, name, sizeof name)) snprintf(name, sizeof name, "%s", def);   // cancel keeps the default name
+						if (save_cap_as(name, fn, sizeof fn)) setstatus("Saved %lu bytes as %s", (unsigned long)cap_bytes, fn);
+						else setstatus("Could not save to " CAP_DIR);
+					}
 				scr = S_MENU;
 			}
 			break;
 
-		case S_REPLAY:
-			if (kd & KEY_B) { scr = S_MENU; break; }
-			if (nnames) {
-				if (kd & KEY_DOWN) fsel = (fsel + 1) % nnames;
-				if (kd & KEY_UP)   fsel = (fsel + nnames - 1) % nnames;
+			case S_REPLAY:
+				if (kd & KEY_B) { scr = S_MENU; break; }
+				if (!nnames) break;
+				if (kd & KEY_DOWN) { fsel = (fsel + 1) % nnames; del_pending = -1; }
+				if (kd & KEY_UP)   { fsel = (fsel + nnames - 1) % nnames; del_pending = -1; }
 				if (kd & KEY_A) {
-					if (!load_cap(names[fsel])) setstatus("Could not read %s", names[fsel]);
-					else {
-						Result r = replay_cap();
-						if (R_SUCCEEDED(r)) setstatus("Sent %s (%lu bytes)", names[fsel], (unsigned long)cap_bytes);
-						else setstatus("Send failed: %08lX", (unsigned long)r);
+					Result r = 0;
+					if (has_ext(names[fsel], ".irk")) {
+						bool is_sirc; int a, c;
+						if (!load_code(names[fsel], &is_sirc, &a, &c)) { setstatus("Could not read %s", names[fsel]); break; }
+						r = is_sirc ? send_sirc12(a, c) : send_nec(a, c);
+					} else {
+						if (!load_cap(names[fsel])) { setstatus("Could not read %s", names[fsel]); break; }
+						r = replay_cap();
+					}
+					if (R_SUCCEEDED(r)) setstatus("Sent %s", names[fsel]);
+					else setstatus("Send failed: %08lX", (unsigned long)r);
+				}
+				if (kd & KEY_X) {
+					char base[NAME_LEN], extbuf[8], name[40], fn[NAME_LEN], oldp[160], newp[160];
+					snprintf(base, sizeof base, "%s", names[fsel]);
+					char *dot = strrchr(base, '.');
+					snprintf(extbuf, sizeof extbuf, "%s", dot ? dot : "");
+					if (dot) *dot = 0;
+					if (ask_name(base, name, sizeof name) && strcmp(name, base)) {
+						unique_file(name, extbuf, fn, sizeof fn);
+						make_path(oldp, sizeof oldp, names[fsel]);
+						make_path(newp, sizeof newp, fn);
+						if (rename(oldp, newp) == 0) setstatus("Renamed to %s", fn);
+						else setstatus("Rename failed");
+						nnames = list_lib(names, MAX_FILES);
+						for (int i = 0; i < nnames; i++) if (!strcmp(names[i], fn)) fsel = i;
 					}
 				}
-			}
-			break;
+				if (kd & KEY_Y) {
+					if (del_pending != fsel) {
+						del_pending = fsel;
+						setstatus("Press Y again to delete %s", names[fsel]);
+					} else {
+						char path[160];
+						make_path(path, sizeof path, names[fsel]);
+						if (remove(path) == 0) setstatus("Deleted %s", names[fsel]);
+						else setstatus("Could not delete %s", names[fsel]);
+						del_pending = -1;
+						nnames = list_lib(names, MAX_FILES);
+						if (fsel >= nnames) fsel = nnames ? nnames - 1 : 0;
+					}
+				}
+				break;
 
 		case S_NEC:
 		case S_SIRC: {
@@ -412,6 +535,14 @@ int main(void)
 				if (R_SUCCEEDED(r)) setstatus("Sent addr %02X cmd %02X", c->addr, c->cmd);
 				else setstatus("Send failed: %08lX", (unsigned long)r);
 			}
+				if (kd & KEY_Y) {
+					char def[40], name[40], fn[NAME_LEN];
+					snprintf(def, sizeof def, "%s %02X %02X", scr == S_NEC ? "NEC" : "Sony", c->addr, c->cmd);
+					if (ask_name(def, name, sizeof name)) {
+						if (save_code(scr == S_SIRC, c->addr, c->cmd, name, fn, sizeof fn)) setstatus("Saved as %s", fn);
+						else setstatus("Could not save to " CAP_DIR);
+					}
+				}
 			break;
 		}
 
@@ -476,16 +607,25 @@ int main(void)
 				hex_line(cap_data[i], n);
 			}
 			break;
-		case S_REPLAY:
-			printf("\x1b[1;1H REPLAY   (Up/Down, A = send, B = back)\n\n");
-			if (!nnames) printf(" (none)\n");
-			for (int i = 0; i < nnames; i++) printf(" %c %s\n", i == fsel ? '>' : ' ', names[i]);
-			break;
+			case S_REPLAY: {
+				printf("\x1b[1;1H SAVED BEAMS   (B = back)\n A send   X rename   Y delete\n\n");
+				if (!nnames) printf(" (nothing saved yet)\n");
+				int first = fsel > 10 ? fsel - 10 : 0;
+				for (int i = first; i < nnames && i < first + 21; i++) {
+					char shown[NAME_LEN];
+					snprintf(shown, sizeof shown, "%s", names[i]);
+					char *dot = strrchr(shown, '.');
+					bool code = dot && !strcmp(dot, ".irk");
+					if (dot) *dot = 0;
+					printf(" %c %-26.26s %s\n", i == fsel ? '>' : ' ', shown, code ? "code" : "rec");
+				}
+				break;
+			}
 		case S_NEC:
 		case S_SIRC: {
 			Code *c = (scr == S_NEC) ? &nec : &sirc;
 			printf("\x1b[1;1H %s\n", scr == S_NEC ? "NEC SENDER" : "SONY SIRC-12 SENDER");
-			printf(" Left/Right field, Up/Down +-1, L/R +-16\n A = send, B = back\n\n");
+			printf(" Left/Right field, Up/Down +-1, L/R +-16\n A = send, Y = save as...\n B = back\n\n");
 			printf(" %c Address: %02X\n %c Command: %02X\n", c->field ? ' ' : '>', c->addr, c->field ? '>' : ' ', c->cmd);
 			break;
 		}

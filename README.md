@@ -8,10 +8,10 @@ Record and send infrared from the 3DS IR port, using libctru's `ir:USER` service
 
 | Menu item | What happens |
 |---|---|
-| Record IR | Captures the raw byte stream from the IR transceiver, plus the idle time between chunks. B stops and saves to `sdmc:/3ds/irbeam/capNNN.irc`. |
-| Replay a saved capture | Loads a `.irc` and sends the same bytes back out at the same bit rate. |
-| Send NEC code | Builds a standard NEC frame (address, command) for TV, stereo and similar remotes. |
-| Send Sony SIRC-12 | Builds a 12-bit Sony frame, repeated 3 times. |
+| Record IR | Captures the raw byte stream from the IR transceiver, plus the idle time between chunks. B stops, asks for a name on the on-screen keyboard (Cancel keeps the default name "Beam 1") and saves to `sdmc:/3ds/irbeam/<name>.irc`. |
+| Saved beams | Lists everything you've saved. A sends it, X renames it, Y (twice) deletes it. Recordings are replayed at the same bit rate they were captured at. |
+| Send NEC code | Builds a standard NEC frame (address, command) for TV, stereo and similar remotes. Y saves the code under a name. |
+| Send Sony SIRC-12 | Builds a 12-bit Sony frame, repeated 3 times. Y saves the code under a name. |
 | Carrier test | Sends a continuous ~38 kHz burst while A is held. |
 | Settings | Bit-rate value, receive flag, receive chunk size. |
 
@@ -47,6 +47,10 @@ This produces `irbeam.3dsx`. Copy it to `sdmc:/3ds/` and launch it from the Home
 `make cia` produces `irbeam.cia` (needs `makerom` and `bannertool` on your PATH). `cia/app.rsf` lists the services the app may use, including `ir:USER`; without it the app would fail to start as an installed title. The title ID `0xFF3F9` is arbitrary, so change it if it clashes. Install the CIA with FBI.
 
 With no local toolchain, push this folder to GitHub. `.github/workflows/build.yml` builds it in the official devkitPro container and builds `makerom` and `bannertool` from source, and uploads both the `.3dsx` and the `.cia` as build artifacts.
+
+## Saved code format (`.irk`)
+
+One line of text, so you can also write them by hand: `IRK1 NEC 7 2` or `IRK1 SIRC 1 21` (protocol, address, command in decimal).
 
 ## Capture file format (`.irc`)
 
