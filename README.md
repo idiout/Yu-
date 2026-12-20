@@ -50,7 +50,7 @@ With no local toolchain, push this folder to GitHub. `.github/workflows/build.ym
 
 ## Saved code format (`.irk`)
 
-One line of text, so you can also write them by hand: `IRK1 NEC 7 2` or `IRK1 SIRC 1 21` (protocol, address, command in decimal).
+One line of text, so you can also write them by hand: `IRK1 NEC 7 2`, `IRK1 SIRC 1 21` or `IRK1 SAMSUNG 7 2` (protocol, address, command in decimal). Ready-made Samsung TV beams are in `beams/samsung/`.
 
 ## Capture file format (`.irc`)
 

@@ -265,8 +265,8 @@ static int list_lib(char names[][NAME_LEN], int max)
 	return n;
 }
 
-// .irk = one line of text: IRK1 <NEC|SIRC> <address> <command>
-static bool load_code(const char *file, bool *is_sirc, int *addr, int *cmd)
+// .irk = one line of text: IRK1 <NEC|SIRC|SAMSUNG> <address> <command> (decimal)
+static bool load_code(const char *file, int *proto, int *addr, int *cmd)
 {
 	char path[160], kind[8] = "";
 	make_path(path, sizeof path, file);
@@ -275,10 +275,10 @@ static bool load_code(const char *file, bool *is_sirc, int *addr, int *cmd)
 	int n = fscanf(f, "IRK1 %7s %d %d", kind, addr, cmd);
 	fclose(f);
 	if (n != 3) return false;
-	*is_sirc = !strcmp(kind, "SIRC");
-	if (!*is_sirc && strcmp(kind, "NEC")) return false;
-	*addr &= *is_sirc ? 31 : 255;
-	*cmd  &= *is_sirc ? 127 : 255;
+	*proto = !strcmp(kind, "NEC") ? 0 : !strcmp(kind, "SIRC") ? 1 : !strcmp(kind, "SAMSUNG") ? 2 : -1;
+	if (*proto < 0) return false;
+	*addr &= *proto == 1 ? 31 : 255;
+	*cmd  &= *proto == 1 ? 127 : 255;
 	return true;
 }
 
@@ -323,6 +323,25 @@ static Result send_nec(int addr, int cmd)
 	u16 t[80]; int n = 0;
 	u8 b[4] = { (u8)addr, (u8)~addr, (u8)cmd, (u8)~cmd };
 	t[n++] = 9000; t[n++] = 4500;
+	for (int i = 0; i < 4; i++)
+		for (int bit = 0; bit < 8; bit++) {
+			t[n++] = 560;
+			t[n++] = ((b[i] >> bit) & 1) ? 1690 : 560;
+		}
+	t[n++] = 560;
+	static u8 buf[1024];
+	int len = build_frame(buf, sizeof buf, t, n, 0);
+	Result r = IRU_SetBitRate(g_rate);
+	if (R_FAILED(r)) return r;
+	return iruSendData(buf, len, true);
+}
+
+// Samsung TV remotes: NEC-like, but a 4.5 ms + 4.5 ms header and the address byte sent twice.
+static Result send_samsung(int addr, int cmd)
+{
+	u16 t[80]; int n = 0;
+	u8 b[4] = { (u8)addr, (u8)addr, (u8)cmd, (u8)~cmd };
+	t[n++] = 4500; t[n++] = 4500;
 	for (int i = 0; i < 4; i++)
 		for (int bit = 0; bit < 8; bit++) {
 			t[n++] = 560;
@@ -476,9 +495,9 @@ int main(void)
 				if (kd & KEY_A) {
 					Result r = 0;
 					if (has_ext(names[fsel], ".irk")) {
-						bool is_sirc; int a, c;
-						if (!load_code(names[fsel], &is_sirc, &a, &c)) { setstatus("Could not read %s", names[fsel]); break; }
-						r = is_sirc ? send_sirc12(a, c) : send_nec(a, c);
+						int proto, a, c;
+						if (!load_code(names[fsel], &proto, &a, &c)) { setstatus("Could not read %s", names[fsel]); break; }
+						r = proto == 1 ? send_sirc12(a, c) : proto == 2 ? send_samsung(a, c) : send_nec(a, c);
 					} else {
 						if (!load_cap(names[fsel])) { setstatus("Could not read %s", names[fsel]); break; }
 						r = replay_cap();
