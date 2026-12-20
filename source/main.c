@@ -56,7 +56,10 @@ static volatile bool rec_run = false, rec_active = false;
 static volatile Result rec_err = 0;
 static bool recv_stuck = false;
 
-static bool dirty = true;   // screens are redrawn only when something changed
+static bool dirty = true;
+static int test_pat = 0;            // carrier test pattern: 0 = 36 kHz carrier, 1 = solid pulses
+static u32 test_sent = 0;
+static Result test_last = 0;   // screens are redrawn only when something changed
 static void setstatus(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #include <stdarg.h>
 static void setstatus(const char *fmt, ...)
@@ -613,12 +616,15 @@ int main(void)
 
 		case S_TEST:
 			if (kd & KEY_B) { scr = S_MENU; break; }
+			if (kd & KEY_X) { test_pat ^= 1; dirty = true; }
 			if (kh & KEY_A) {
 				static u8 burst[256];
-				memset(burst, BURST_BYTE, sizeof burst);
+				memset(burst, test_pat ? 0x00 : BURST_BYTE, sizeof burst);
 				Result r = IRU_SetBitRate(g_rate);
 				if (R_SUCCEEDED(r)) r = iruSendData(burst, sizeof burst, true);
-				if (R_FAILED(r)) setstatus("Send failed: %08lX", (unsigned long)r);
+				test_last = r; test_sent++;
+					if (R_FAILED(r)) setstatus("Send failed: %08lX", (unsigned long)r);
+					else if ((test_sent & 7) == 0) dirty = true;
 			}
 			break;
 
@@ -689,7 +695,8 @@ int main(void)
 		}
 		case S_TEST:
 			printf("\x1b[1;1H CARRIER TEST   (hold A, B = back)\n\n");
-			printf(" Sends a continuous ~%.1f kHz burst.\n", (double)baud_of(g_rate) / 2000.0);
+			printf(" Pattern: %s  (X = switch)\n", test_pat ? "solid pulses (brightest)" : "36 kHz carrier");
+			printf(" Sent: %lu   Last result: %08lX\n\n", (unsigned long)test_sent, (unsigned long)test_last);
 			printf(" The LED is invisible, but a phone\n camera shows it as a purple glow.\n");
 			break;
 		case S_SETTINGS:
