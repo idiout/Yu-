@@ -178,6 +178,100 @@ static void rec_end(void)
 	for (int i = 0; i < 200 && rec_active; i++) svcSleepThread(10000000LL);
 	if (rec_active) recv_stuck = true;
 }
+// ---------------------------------------------------------------- learn a remote (timing)
+// IRU:GetIRLEDRecvState returns the IR receive bit, latched: 1 means a signal was seen since the
+// last call. Polling it fast gives the on/off envelope of a remote's bursts, which is what the
+// carrier sender needs, instead of the serial-decoded bytes that the raw recorder captures.
+
+#define MAX_MARKS    600
+#define LEARN_END_US 40000     // this much quiet after a burst ends the capture
+#define MARK_GAP_US  200       // quieter than this inside a burst still counts as one mark
+#define MIN_HITS     3         // ignore marks with fewer hits (noise)
+
+static u64 lrn_s[MAX_MARKS], lrn_e[MAX_MARKS];
+static u16 lrn_t[MAX_MARKS * 2];
+static int lrn_nt = 0;
+static volatile u32 lrn_n = 0, lrn_polls = 0, lrn_hits = 0;
+static volatile bool lrn_run = false, lrn_active = false, lrn_done = false;
+static bool lrn_have = false, lrn_rx = false;      // lrn_rx: also run a receive transfer in the background
+static volatile Result lrn_err = 0;
+static u64 lrn_t0, lrn_t1;
+static u32 lrn_tick = 0;
+
+static void learn_thread(void *arg)
+{
+	(void)arg;
+	const u64 mark_gap = (u64)SYSCLOCK_ARM11 * MARK_GAP_US / 1000000ULL;
+	const u64 end_gap  = (u64)SYSCLOCK_ARM11 * LEARN_END_US / 1000000ULL;
+	bool in_mark = false;
+	u64 ms = 0, last = 0;
+	u32 mh = 0, fin = 0;
+	Result r;
+
+	if (lrn_rx) {
+		r = IRU_StartRecvTransfer(RING_SIZE, 1);
+		if (R_FAILED(r)) { lrn_err = r; lrn_rx = false; lrn_active = false; return; }
+	}
+	lrn_t0 = svcGetSystemTick();
+	while (lrn_run) {
+		u32 v = 0;
+		r = IRU_GetIRLEDRecvState(&v);
+		u64 now = svcGetSystemTick();
+		if (R_FAILED(r)) { lrn_err = r; break; }
+		lrn_polls++;
+		if (v) {
+			lrn_hits++;
+			last = now;
+			if (!in_mark) { in_mark = true; ms = now; mh = 0; }
+			mh++;
+		} else if (in_mark && now - last > mark_gap) {
+			if (mh >= MIN_HITS && lrn_n < MAX_MARKS) { lrn_s[lrn_n] = ms; lrn_e[lrn_n] = last; lrn_n++; }
+			in_mark = false;
+		}
+		if (lrn_n >= MAX_MARKS || (!in_mark && lrn_n && now - lrn_e[lrn_n - 1] > end_gap)) { lrn_done = true; break; }
+	}
+	lrn_t1 = svcGetSystemTick();
+	if (lrn_rx) IRU_WaitRecvTransfer(&fin);
+	lrn_active = false;
+}
+
+static void learn_begin(void)
+{
+	lrn_n = 0; lrn_polls = 0; lrn_hits = 0; lrn_err = 0;
+	lrn_done = false; lrn_have = false; lrn_nt = 0;
+	lrn_run = true; lrn_active = true;
+	s32 prio = 0x30;
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	Thread t = threadCreate(learn_thread, NULL, 16 * 1024, prio - 1, -2, true);
+	if (!t) { lrn_run = false; lrn_active = false; setstatus("Could not start learn thread."); }
+}
+
+static void learn_end(void)
+{
+	lrn_run = false;
+	for (int i = 0; i < 200 && lrn_active; i++) svcSleepThread(10000000LL);
+}
+
+// Marks and gaps in microseconds, starting and ending with a mark. Burst edges are only known to
+// within one poll interval, so marks are widened and gaps narrowed by the average interval.
+static int learn_timings(u16 *t, int max)
+{
+	u32 n = lrn_n;
+	if (!n) return 0;
+	double us = 1e6 / (double)SYSCLOCK_ARM11;
+	double avg = lrn_polls ? (double)(lrn_t1 - lrn_t0) * us / lrn_polls : 50.0;
+	int k = 0;
+	for (u32 i = 0; i < n && k + 2 <= max; i++) {
+		double m = (double)(lrn_e[i] - lrn_s[i]) * us + avg;
+		t[k++] = (u16)(m > 65000 ? 65000 : m);
+		if (i + 1 < n) {
+			double sp = (double)(lrn_s[i + 1] - lrn_e[i]) * us - avg;
+			if (sp < 50) sp = 50;
+			t[k++] = (u16)(sp > 65000 ? 65000 : sp);
+		}
+	}
+	return k;
+}
 
 // ---------------------------------------------------------------- capture files
 // "IRC1" | u8 rate | u8 flag | u16 count | count x { u32 gap_us | u16 len | len bytes }
@@ -307,7 +401,7 @@ static int list_lib(char names[][NAME_LEN], int max)
 	int n = 0;
 	struct dirent *e;
 	while (n < max && (e = readdir(d))) {
-		if ((has_ext(e->d_name, ".irc") || has_ext(e->d_name, ".irk")) && strlen(e->d_name) < NAME_LEN)
+		if ((has_ext(e->d_name, ".irc") || has_ext(e->d_name, ".irk") || has_ext(e->d_name, ".irl")) && strlen(e->d_name) < NAME_LEN)
 			strcpy(names[n++], e->d_name);
 	}
 	closedir(d);
@@ -332,6 +426,37 @@ static bool load_code(const char *file, int *proto, int *addr, int *cmd)
 	return true;
 }
 
+// .irl = one line of text: IRL1 <count> <mark_us> <space_us> <mark_us> ...
+static int load_learned(const char *file, u16 *t, int max)
+{
+	char path[160];
+	make_path(path, sizeof path, file);
+	FILE *f = fopen(path, "r");
+	if (!f) return 0;
+	int n = 0;
+	if (fscanf(f, "IRL1 %d", &n) != 1 || n < 1 || n > max) { fclose(f); return 0; }
+	for (int i = 0; i < n; i++) {
+		int v;
+		if (fscanf(f, "%d", &v) != 1 || v < 1 || v > 65535) { fclose(f); return 0; }
+		t[i] = (u16)v;
+	}
+	fclose(f);
+	return n;
+}
+
+static bool save_learned(const u16 *t, int n, const char *name, char *outfile, size_t sz)
+{
+	char path[160];
+	unique_file(name, ".irl", outfile, sz);
+	make_path(path, sizeof path, outfile);
+	FILE *f = fopen(path, "w");
+	if (!f) return false;
+	fprintf(f, "IRL1 %d", n);
+	for (int i = 0; i < n; i++) fprintf(f, " %u", t[i]);
+	fputc('\n', f);
+	fclose(f);
+	return true;
+}
 // ---------------------------------------------------------------- sending
 
 static Result replay_cap(void)
@@ -386,6 +511,15 @@ static Result send_nec(int addr, int cmd)
 	return iruSendData(buf, len, true);
 }
 
+// Send learned mark/space timings through the carrier synthesiser.
+static Result send_timings(const u16 *t, int n)
+{
+	static u8 buf[4096];
+	int len = build_frame(buf, sizeof buf, t, n, 0);
+	Result r = IRU_SetBitRate(g_rate);
+	if (R_FAILED(r)) return r;
+	return iruSendData(buf, len, true);
+}
 // Samsung TV remotes: NEC-like, but a 4.5 ms + 4.5 ms header and the address byte sent twice.
 static Result send_samsung(int addr, int cmd)
 {
@@ -421,18 +555,19 @@ static Result send_sirc12(int addr, int cmd)
 
 // ---------------------------------------------------------------- UI
 
-typedef enum { S_MENU, S_RECORD, S_REPLAY, S_NEC, S_SIRC, S_TEST, S_SETTINGS } Screen;
+typedef enum { S_MENU, S_RECORD, S_REPLAY, S_NEC, S_SIRC, S_TEST, S_SETTINGS, S_LEARN } Screen;
 typedef struct { int field, addr, cmd; } Code;
 
 static const char *menu_items[] = {
-	"Record IR",
+	"Learn a remote (record timing)",
 	"Saved beams (send/rename/delete)",
 	"Send NEC code (TV/stereo remotes)",
 	"Send Sony SIRC-12 code",
 	"Carrier test (point a phone camera at it)",
 	"Settings",
+	"Record raw bytes (advanced)",
 };
-#define N_MENU 6
+#define N_MENU 7
 
 static void hex_line(const u8 *d, int n)
 {
@@ -498,6 +633,11 @@ int main(void)
 				switch (sel) {
 				case 0:
 					if (recv_stuck) { setstatus("Recv is stuck, restart the app."); break; }
+					learn_begin();
+					if (lrn_active) { setstatus("Waiting for a button press..."); scr = S_LEARN; }
+					break;
+				case 6:
+					if (recv_stuck) { setstatus("Recv is stuck, restart the app."); break; }
 					rec_begin();
 					if (rec_active) { setstatus("Recording... B = stop & save"); scr = S_RECORD; }
 					break;
@@ -543,7 +683,12 @@ int main(void)
 				if (kd & KEY_UP)   { fsel = (fsel + nnames - 1) % nnames; del_pending = -1; }
 				if (kd & KEY_A) {
 					Result r = 0;
-					if (has_ext(names[fsel], ".irk")) {
+					if (has_ext(names[fsel], ".irl")) {
+	static u16 tl[MAX_MARKS * 2];
+	int nl = load_learned(names[fsel], tl, MAX_MARKS * 2);
+	if (!nl) { setstatus("Could not read %s", names[fsel]); break; }
+	r = send_timings(tl, nl);
+} else if (has_ext(names[fsel], ".irk")) {
 						int proto, a, c;
 						if (!load_code(names[fsel], &proto, &a, &c)) { setstatus("Could not read %s", names[fsel]); break; }
 						r = proto == 1 ? send_sirc12(a, c) : proto == 2 ? send_samsung(a, c) : send_nec(a, c);
@@ -614,6 +759,38 @@ int main(void)
 			break;
 		}
 
+					case S_LEARN:
+				if (kd & KEY_B) { learn_end(); scr = S_MENU; break; }
+				if (!lrn_active && lrn_done && !lrn_have) {
+					lrn_nt = learn_timings(lrn_t, MAX_MARKS * 2);
+					lrn_have = lrn_nt > 0;
+					if (lrn_have) setstatus("Captured %d timings. A = test, Y = save", lrn_nt);
+					else setstatus("Capture was empty. X = try again");
+				}
+				if (!lrn_active && lrn_err) { setstatus("Poll error %08lX", (unsigned long)lrn_err); lrn_err = 0; }
+				if (kd & KEY_R) {
+					learn_end(); lrn_rx = !lrn_rx; learn_begin();
+					setstatus(lrn_rx ? "Background receive ON. Press a button." : "Background receive OFF. Press a button.");
+				}
+				if (kd & KEY_X) { learn_end(); learn_begin(); setstatus("Waiting for a button press..."); }
+				if (lrn_have && (kd & KEY_A)) {
+					Result r = send_timings(lrn_t, lrn_nt);
+					if (R_SUCCEEDED(r)) setstatus("Sent the learned signal");
+					else setstatus("Send failed: %08lX", (unsigned long)r);
+				}
+				if (lrn_have && (kd & KEY_Y)) {
+					char def[40], name[40], fn[NAME_LEN], t[NAME_LEN];
+					for (int i = 1; i < 1000; i++) {
+						snprintf(def, sizeof def, "Learned %d", i);
+						snprintf(t, sizeof t, "%s.irl", def);
+						if (!file_exists(t)) break;
+					}
+					if (ask_name(def, name, sizeof name)) {
+						if (save_learned(lrn_t, lrn_nt, name, fn, sizeof fn)) setstatus("Saved as %s", fn);
+						else setstatus("Could not save to " CAP_DIR);
+					}
+				}
+				break;
 		case S_TEST:
 			if (kd & KEY_B) { scr = S_MENU; break; }
 			if (kd & KEY_X) { test_pat ^= 1; dirty = true; }
@@ -648,7 +825,7 @@ int main(void)
 
 		// ---- draw (only when something changed: the console is single-buffered and tears otherwise)
 		static u32 last_n = 0xFFFFFFFFu, last_b = 0xFFFFFFFFu;
-		if (kd || last_n != ncaps || last_b != cap_bytes) dirty = true;
+		if (kd || last_n != ncaps || last_b != cap_bytes || (scr == S_LEARN && lrn_active && (++lrn_tick % 10) == 0)) dirty = true;
 		last_n = ncaps; last_b = cap_bytes;
 		if (!dirty) { gspWaitForVBlank(); continue; }
 		dirty = false;
@@ -679,9 +856,9 @@ int main(void)
 					char shown[NAME_LEN];
 					snprintf(shown, sizeof shown, "%s", names[i]);
 					char *dot = strrchr(shown, '.');
-					bool code = dot && !strcmp(dot, ".irk");
+					const char *kind = !dot ? "rec" : !strcmp(dot, ".irk") ? "code" : !strcmp(dot, ".irl") ? "learned" : "rec";
 					if (dot) *dot = 0;
-					printf(" %c %-26.26s %s\n", i == fsel ? '>' : ' ', shown, code ? "code" : "rec");
+					printf(" %c %-26.26s %s\n", i == fsel ? '>' : ' ', shown, kind);
 				}
 				break;
 			}
@@ -693,6 +870,20 @@ int main(void)
 			printf(" %c Address: %02X\n %c Command: %02X\n", c->field ? ' ' : '>', c->addr, c->field ? '>' : ' ', c->cmd);
 			break;
 		}
+				case S_LEARN:
+			printf("\x1b[1;1H LEARN A REMOTE   (B = back)\n\n");
+			if (lrn_active) {
+				printf(" Hold the remote close to the 3DS\n top-edge IR window and press ONE\n button.\n\n");
+				printf(" Polls: %lu  Hits: %lu  Marks: %lu\n\n", (unsigned long)lrn_polls, (unsigned long)lrn_hits, (unsigned long)lrn_n);
+				printf(" X = restart\n R = background receive: %s\n", lrn_rx ? "ON" : "off");
+			} else if (lrn_have) {
+				printf(" Captured %d timings (%lu marks)\n First: ", lrn_nt, (unsigned long)lrn_n);
+				for (int i = 0; i < lrn_nt && i < 6; i++) printf("%u ", lrn_t[i]);
+				printf("\n\n A = send test    Y = save as...\n X = capture again\n");
+			} else {
+				printf(" Nothing captured.\n X = try again\n");
+			}
+			break;
 		case S_TEST:
 			printf("\x1b[1;1H CARRIER TEST   (hold A, B = back)\n\n");
 			printf(" Pattern: %s  (X = switch)\n", test_pat ? "solid pulses (brightest)" : "36 kHz carrier");
@@ -713,7 +904,8 @@ int main(void)
 
 	// A recv that is still blocked in the service would hang iruExit, so only close cleanly if idle.
 	if (rec_run) rec_run = false;
-	if (!rec_active && ir_ok) iruExit();
+	learn_end();
+	if (!rec_active && !lrn_active && ir_ok) iruExit();
 	gfxExit();
 	return 0;
 }

@@ -8,7 +8,8 @@ Record and send infrared from the 3DS IR port, using libctru's `ir:USER` service
 
 | Menu item | What happens |
 |---|---|
-| Record IR | Captures the raw byte stream from the IR transceiver, plus the idle time between chunks. B stops, asks for a name on the on-screen keyboard (Cancel keeps the default name "Beam 1") and saves to `sdmc:/3ds/irbeam/<name>.irc`. |
+| Learn a remote | Polls the IR receive bit and measures the remote's burst and gap lengths, then replays them through the carrier sender. Press one button on the remote while the 3DS top-edge IR window faces it. A sends a test, Y saves it under a name (`.irl`). If Polls goes up but Hits stays at 0 while you press the remote, press R to turn on background receive and try again. |
+| Record raw bytes (advanced) | Captures the bytes the IR chip's serial decoder produces. Useful for other IrDA devices, but TV remotes will not replay from it. B stops and asks for a name (Cancel keeps the default name) and saves to `sdmc:/3ds/irbeam/<name>.irc`. |
 | Saved beams | Lists everything you've saved. A sends it, X renames it, Y (twice) deletes it. Recordings are replayed at the same bit rate they were captured at. |
 | Send NEC code | Builds a standard NEC frame (address, command) for TV, stereo and similar remotes. Y saves the code under a name. |
 | Send Sony SIRC-12 | Builds a 12-bit Sony frame, repeated 3 times. Y saves the code under a name. |
@@ -47,6 +48,10 @@ This produces `irbeam.3dsx`. Copy it to `sdmc:/3ds/` and launch it from the Home
 `make cia` produces `irbeam.cia` (needs `makerom` and `bannertool` on your PATH). `cia/app.rsf` lists the services the app may use, including `ir:USER`; without it the app would fail to start as an installed title. The title ID `0xFF3F9` is arbitrary, so change it if it clashes. Install the CIA with FBI.
 
 With no local toolchain, push this folder to GitHub. `.github/workflows/build.yml` builds it in the official devkitPro container and builds `makerom` and `bannertool` from source, and uploads both the `.3dsx` and the `.cia` as build artifacts.
+
+## Learned remote format (`.irl`)
+
+One line of text: `IRL1 <count> <mark_us> <space_us> <mark_us> ...`, alternating burst and gap lengths in microseconds, starting and ending with a burst.
 
 ## Saved code format (`.irk`)
 
