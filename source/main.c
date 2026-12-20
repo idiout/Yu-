@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <unistd.h>
 #include <malloc.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -26,6 +27,7 @@
 #define IDLE_BYTE    0xFF         // no carrier (one short start-bit blip per byte)
 #define MAX_FILES    64
 #define NAME_LEN     48
+#define LIB_PER      9             // saved-beam rows per page
 
 // ---------------------------------------------------------------- state
 
@@ -57,6 +59,7 @@ static volatile Result rec_err = 0;
 static bool recv_stuck = false;
 
 static bool dirty = true;
+static char cur_dir[40] = "";      // folder being browsed; new saves go here ("" = main folder)
 static int test_pat = 0;            // carrier test pattern: 0 = 36 kHz carrier, 1 = solid pulses
 static u32 test_sent = 0;
 static Result test_last = 0;   // screens are redrawn only when something changed
@@ -276,7 +279,11 @@ static int learn_timings(u16 *t, int max)
 // ---------------------------------------------------------------- capture files
 // "IRC1" | u8 rate | u8 flag | u16 count | count x { u32 gap_us | u16 len | len bytes }
 
-static void make_path(char *out, size_t n, const char *file) { snprintf(out, n, "%s/%s", CAP_DIR, file); }
+static void make_path(char *out, size_t n, const char *file)
+{
+	if (cur_dir[0]) snprintf(out, n, "%s/%s/%s", CAP_DIR, cur_dir, file);
+	else snprintf(out, n, "%s/%s", CAP_DIR, file);
+}
 
 static bool file_exists(const char *file)
 {
@@ -315,7 +322,7 @@ static bool ask_name(const char *initial, char *out, size_t n)
 	char raw[64] = "";
 	swkbdInit(&kb, SWKBD_TYPE_NORMAL, 2, 24);
 	swkbdSetInitialText(&kb, initial);
-	swkbdSetHintText(&kb, "Name this IR beam");
+	swkbdSetHintText(&kb, "Enter a name");
 	swkbdSetButton(&kb, SWKBD_BUTTON_LEFT, "Cancel", false);
 	swkbdSetButton(&kb, SWKBD_BUTTON_RIGHT, "Save", true);
 	swkbdSetValidation(&kb, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
@@ -364,7 +371,7 @@ static bool save_code(bool is_sirc, int addr, int cmd, const char *name, char *o
 static bool load_cap(const char *name)
 {
 	char path[160];
-	snprintf(path, sizeof path, "%s/%s", CAP_DIR, name);
+	make_path(path, sizeof path, name);
 	FILE *f = fopen(path, "rb");
 	if (!f) return false;
 	char magic[4]; u16 cnt = 0; int rate, flag;
@@ -391,25 +398,46 @@ static bool has_ext(const char *f, const char *ext)
 	return l > e && !strcmp(f + l - e, ext);
 }
 
-static int cmp_names(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
+static bool is_folder_entry(const char *n) { size_t l = strlen(n); return l && n[l - 1] == '/'; }
 
-// Saved beams: captures (.irc) and remote codes (.irk), sorted by name.
-static int list_lib(char names[][NAME_LEN], int max)
+// Folders first, then files, each sorted by name.
+static int cmp_names(const void *a, const void *b)
 {
-	DIR *d = opendir(CAP_DIR);
-	if (!d) return 0;
-	int n = 0;
-	struct dirent *e;
-	while (n < max && (e = readdir(d))) {
-		if ((has_ext(e->d_name, ".irc") || has_ext(e->d_name, ".irk") || has_ext(e->d_name, ".irl")) && strlen(e->d_name) < NAME_LEN)
-			strcpy(names[n++], e->d_name);
-	}
-	closedir(d);
-	qsort(names, n, NAME_LEN, cmp_names);
-	return n;
+	const char *x = (const char *)a, *y = (const char *)b;
+	bool dx = is_folder_entry(x), dy = is_folder_entry(y);
+	if (dx != dy) return dx ? -1 : 1;
+	return strcmp(x, y);
 }
 
-// .irk = one line of text: IRK1 <NEC|SIRC|SAMSUNG> <address> <command> (decimal)
+// Saved beams in the current folder: "../" (when inside a folder), folders ("name/") at the top
+// level, then captures (.irc), remote codes (.irk) and learned remotes (.irl).
+static int list_lib(char names[][NAME_LEN], int max)
+{
+	char dir[160];
+	if (cur_dir[0]) snprintf(dir, sizeof dir, "%s/%s", CAP_DIR, cur_dir);
+	else snprintf(dir, sizeof dir, "%s", CAP_DIR);
+	DIR *d = opendir(dir);
+	if (!d) return 0;
+	int n = 0;
+	if (cur_dir[0]) strcpy(names[n++], "../");
+	int start = n;
+	struct dirent *e;
+	while (n < max && (e = readdir(d))) {
+		size_t l = strlen(e->d_name);
+		if (e->d_name[0] == '.') continue;
+		char full[240];
+		struct stat st;
+		snprintf(full, sizeof full, "%s/%s", dir, e->d_name);
+		if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+			if (!cur_dir[0] && l + 1 < NAME_LEN) snprintf(names[n++], NAME_LEN, "%s/", e->d_name);   // one level only
+		} else if ((has_ext(e->d_name, ".irc") || has_ext(e->d_name, ".irk") || has_ext(e->d_name, ".irl")) && l < NAME_LEN) {
+			strcpy(names[n++], e->d_name);
+		}
+	}
+	closedir(d);
+	qsort(names + start, n - start, NAME_LEN, cmp_names);
+	return n;
+}// .irk = one line of text: IRK1 <NEC|SIRC|SAMSUNG> <address> <command> (decimal)
 static bool load_code(const char *file, int *proto, int *addr, int *cmd)
 {
 	char path[160], kind[8] = "";
@@ -575,6 +603,37 @@ static void hex_line(const u8 *d, int n)
 	printf("\n");
 }
 
+// ---- touchscreen: tappable buttons and list rows on the bottom screen (40 x 30 text cells of 8 px)
+typedef struct { int x0, y0, x1, y1; u32 key; } Btn;
+static Btn btns[16];
+static int nbtn = 0;
+static int list_row0 = 0, list_stride = 1, list_count = 0, list_first = 0;
+
+// Print a button label at (row, *col) and remember its touch area; a tap acts like pressing `key`.
+static void btn(int row, int *col, const char *label, u32 key)
+{
+	int len = (int)strlen(label);
+	printf("\x1b[%d;%dH%s", row, *col, label);
+	if (nbtn < 16) {
+		Btn b = { (*col - 1) * 8 - 4, (row - 1) * 8 - 3, (*col - 1 + len) * 8 + 4, row * 8 + 3, key };
+		btns[nbtn++] = b;
+	}
+	*col += len + 1;
+}
+
+// Key bits a touch at (px, py) stands for; *idx is the tapped list item, or -1.
+static u32 tap_keys(int px, int py, int *idx)
+{
+	*idx = -1;
+	for (int i = 0; i < nbtn; i++)
+		if (px >= btns[i].x0 && px < btns[i].x1 && py >= btns[i].y0 && py < btns[i].y1) return btns[i].key;
+	if (list_count) {
+		int row = py / 8 + 1;
+		if (row >= list_row0 && row < list_row0 + list_stride * list_count)
+			*idx = list_first + (row - list_row0) / list_stride;
+	}
+	return 0;
+}
 static void draw_top(void)
 {
 	consoleSelect(&topScr);
@@ -585,6 +644,7 @@ static void draw_top(void)
 	printf(" Bit rate   : value %u (~%lu baud)\n", g_rate, (unsigned long)baud_of(g_rate));
 	printf(" Carrier    : ~%.1f kHz\n", (double)baud_of(g_rate) / 2000.0);
 	printf(" Capture    : %lu chunks / %lu bytes\n", (unsigned long)ncaps, (unsigned long)cap_bytes);
+	printf(" Saving to  : %s\n", cur_dir[0] ? cur_dir : "(main folder)");
 	printf("\n %s\n", status);
 	if (recv_stuck) printf("\n Recv is stuck: restart the app to record.\n");
 	printf("\x1b[29;1H START = quit");
@@ -621,9 +681,26 @@ int main(void)
 	while (aptMainLoop()) {
 		hidScanInput();
 		u32 kd = hidKeysDown(), kh = hidKeysHeld();
+		int tap_idx = -1;
+		if (kd & KEY_TOUCH) {
+			touchPosition tp;
+			hidTouchRead(&tp);
+			kd |= tap_keys(tp.px, tp.py, &tap_idx);
+		}
+		if (kh & KEY_TOUCH) {          // holding a button down counts as holding its key (carrier test)
+			touchPosition tp;
+			int unused;
+			hidTouchRead(&tp);
+			kh |= tap_keys(tp.px, tp.py, &unused);
+		}
 		if (kd & KEY_START) break;
 
 		// ---- input + bottom-screen content per screen
+		if (tap_idx >= 0) {
+			if (scr == S_MENU) { sel = tap_idx; kd |= KEY_A; }
+			else if (scr == S_REPLAY && tap_idx < nnames) { fsel = tap_idx; del_pending = -1; kd |= KEY_A; }
+			else if ((scr == S_NEC || scr == S_SIRC) && tap_idx < 2) { ((scr == S_NEC) ? &nec : &sirc)->field = tap_idx; }
+		}
 		switch (scr) {
 		case S_MENU:
 			if (kd & KEY_DOWN) sel = (sel + 1) % N_MENU;
@@ -677,18 +754,56 @@ int main(void)
 			break;
 
 			case S_REPLAY:
-				if (kd & KEY_B) { scr = S_MENU; break; }
+				if (kd & KEY_SELECT) {      // leave but keep this folder as the place new saves go to
+					scr = S_MENU;
+					setstatus("New saves go to: %s", cur_dir[0] ? cur_dir : "main folder");
+					break;
+				}
+				if (kd & KEY_B) {
+					if (cur_dir[0]) {       // up one level
+						char back[44];
+						snprintf(back, sizeof back, "%s/", cur_dir);
+						cur_dir[0] = 0;
+						nnames = list_lib(names, MAX_FILES); fsel = 0; del_pending = -1;
+						for (int i = 0; i < nnames; i++) if (!strcmp(names[i], back)) fsel = i;
+					} else scr = S_MENU;
+					break;
+				}
+				if (kd & KEY_L) {           // new folder
+					if (cur_dir[0]) setstatus("Folders can only be made in the main folder");
+					else {
+						char name[40], path[160], key[44];
+						if (ask_name("New remote", name, sizeof name)) {
+							make_path(path, sizeof path, name);
+							if (mkdir(path, 0777) == 0) {
+								setstatus("Created folder %s", name);
+								nnames = list_lib(names, MAX_FILES); fsel = 0;
+								snprintf(key, sizeof key, "%s/", name);
+								for (int i = 0; i < nnames; i++) if (!strcmp(names[i], key)) fsel = i;
+							} else setstatus("Could not create %s", name);
+						}
+					}
+				}
 				if (!nnames) break;
-				if (kd & KEY_DOWN) { fsel = (fsel + 1) % nnames; del_pending = -1; }
-				if (kd & KEY_UP)   { fsel = (fsel + nnames - 1) % nnames; del_pending = -1; }
+				if (kd & KEY_DOWN)  { fsel = (fsel + 1) % nnames; del_pending = -1; }
+				if (kd & KEY_UP)    { fsel = (fsel + nnames - 1) % nnames; del_pending = -1; }
+				if (kd & KEY_RIGHT) { fsel += LIB_PER; if (fsel >= nnames) fsel = nnames - 1; del_pending = -1; }
+				if (kd & KEY_LEFT)  { fsel -= LIB_PER; if (fsel < 0) fsel = 0; del_pending = -1; }
 				if (kd & KEY_A) {
+					if (is_folder_entry(names[fsel])) {      // open a folder or go up
+						if (!strcmp(names[fsel], "../")) cur_dir[0] = 0;
+						else snprintf(cur_dir, sizeof cur_dir, "%.*s", (int)strlen(names[fsel]) - 1, names[fsel]);
+						nnames = list_lib(names, MAX_FILES); fsel = 0; del_pending = -1;
+						setstatus("%s - press Select to save new beams here", cur_dir[0] ? cur_dir : "Main folder");
+						break;
+					}
 					Result r = 0;
 					if (has_ext(names[fsel], ".irl")) {
-	static u16 tl[MAX_MARKS * 2];
-	int nl = load_learned(names[fsel], tl, MAX_MARKS * 2);
-	if (!nl) { setstatus("Could not read %s", names[fsel]); break; }
-	r = send_timings(tl, nl);
-} else if (has_ext(names[fsel], ".irk")) {
+						static u16 tl[MAX_MARKS * 2];
+						int nl = load_learned(names[fsel], tl, MAX_MARKS * 2);
+						if (!nl) { setstatus("Could not read %s", names[fsel]); break; }
+						r = send_timings(tl, nl);
+					} else if (has_ext(names[fsel], ".irk")) {
 						int proto, a, c;
 						if (!load_code(names[fsel], &proto, &a, &c)) { setstatus("Could not read %s", names[fsel]); break; }
 						r = proto == 1 ? send_sirc12(a, c) : proto == 2 ? send_samsung(a, c) : send_nec(a, c);
@@ -700,37 +815,60 @@ int main(void)
 					else setstatus("Send failed: %08lX", (unsigned long)r);
 				}
 				if (kd & KEY_X) {
-					char base[NAME_LEN], extbuf[8], name[40], fn[NAME_LEN], oldp[160], newp[160];
-					snprintf(base, sizeof base, "%s", names[fsel]);
-					char *dot = strrchr(base, '.');
-					snprintf(extbuf, sizeof extbuf, "%s", dot ? dot : "");
-					if (dot) *dot = 0;
-					if (ask_name(base, name, sizeof name) && strcmp(name, base)) {
-						unique_file(name, extbuf, fn, sizeof fn);
-						make_path(oldp, sizeof oldp, names[fsel]);
-						make_path(newp, sizeof newp, fn);
-						if (rename(oldp, newp) == 0) setstatus("Renamed to %s", fn);
-						else setstatus("Rename failed");
-						nnames = list_lib(names, MAX_FILES);
-						for (int i = 0; i < nnames; i++) if (!strcmp(names[i], fn)) fsel = i;
+					if (!strcmp(names[fsel], "../")) setstatus("That can't be renamed");
+					else {
+						char base[NAME_LEN], extbuf[8], name[40], fn[NAME_LEN], oldp[160], newp[160];
+						bool isdir = is_folder_entry(names[fsel]);
+						snprintf(base, sizeof base, "%s", names[fsel]);
+						if (isdir) { base[strlen(base) - 1] = 0; extbuf[0] = 0; }
+						else {
+							char *dot = strrchr(base, '.');
+							snprintf(extbuf, sizeof extbuf, "%s", dot ? dot : "");
+							if (dot) *dot = 0;
+						}
+						if (ask_name(base, name, sizeof name) && strcmp(name, base)) {
+							if (isdir) {
+								struct stat st;
+								snprintf(fn, sizeof fn, "%s", name);
+								snprintf(oldp, sizeof oldp, "%s/%s", CAP_DIR, base);
+								snprintf(newp, sizeof newp, "%s/%s", CAP_DIR, fn);
+								if (stat(newp, &st) == 0) { setstatus("%s already exists", fn); break; }
+							} else {
+								unique_file(name, extbuf, fn, sizeof fn);
+								make_path(oldp, sizeof oldp, names[fsel]);
+								make_path(newp, sizeof newp, fn);
+							}
+							if (rename(oldp, newp) == 0) setstatus("Renamed to %s", fn);
+							else setstatus("Rename failed");
+							nnames = list_lib(names, MAX_FILES);
+							for (int i = 0; i < nnames; i++) {
+								char shown[NAME_LEN];
+								snprintf(shown, sizeof shown, "%s%s", fn, isdir ? "/" : "");
+								if (!strcmp(names[i], shown)) fsel = i;
+							}
+						}
 					}
 				}
 				if (kd & KEY_Y) {
-					if (del_pending != fsel) {
+					if (!strcmp(names[fsel], "../")) setstatus("Nothing to delete here");
+					else if (del_pending != fsel) {
 						del_pending = fsel;
-						setstatus("Press Y again to delete %s", names[fsel]);
+						setstatus("Press Delete again to delete %s", names[fsel]);
 					} else {
-						char path[160];
-						make_path(path, sizeof path, names[fsel]);
-						if (remove(path) == 0) setstatus("Deleted %s", names[fsel]);
-						else setstatus("Could not delete %s", names[fsel]);
+						char base[NAME_LEN], path[160];
+						bool isdir = is_folder_entry(names[fsel]);
+						snprintf(base, sizeof base, "%s", names[fsel]);
+						if (isdir) base[strlen(base) - 1] = 0;
+						make_path(path, sizeof path, base);
+						int rc = isdir ? rmdir(path) : remove(path);
+						if (rc == 0) setstatus("Deleted %s", base);
+						else setstatus(isdir ? "Could not delete %s (is it empty?)" : "Could not delete %s", base);
 						del_pending = -1;
 						nnames = list_lib(names, MAX_FILES);
 						if (fsel >= nnames) fsel = nnames ? nnames - 1 : 0;
 					}
 				}
 				break;
-
 		case S_NEC:
 		case S_SIRC: {
 			Code *c = (scr == S_NEC) ? &nec : &sirc;
@@ -831,15 +969,18 @@ int main(void)
 		dirty = false;
 		gspWaitForVBlank();
 		draw_top();
-		consoleSelect(&botScr);
+				consoleSelect(&botScr);
 		consoleClear();
+		nbtn = 0; list_count = 0;
+		int col;
 		switch (scr) {
 		case S_MENU:
-			printf("\x1b[1;1H MENU   (Up/Down, A = select)\n\n");
-			for (int i = 0; i < N_MENU; i++) printf(" %c %s\n", i == sel ? '>' : ' ', menu_items[i]);
+			printf("\x1b[1;1H MENU   (tap an item, or Up/Down + A)\n\n");
+			for (int i = 0; i < N_MENU; i++) printf(" %c %s\n\n", i == sel ? '>' : ' ', menu_items[i]);
+			list_row0 = 3; list_stride = 2; list_count = N_MENU; list_first = 0;
 			break;
 		case S_RECORD:
-			printf("\x1b[1;1H RECORDING   (B = stop & save)\n\n");
+			printf("\x1b[1;1H RAW RECORDING\n\n");
 			printf(" Point the remote at the 3DS IR window\n and press a button. Chunks appear\n here when bytes arrive.\n\n");
 			printf(" Chunks: %lu   Bytes: %lu\n\n", (unsigned long)ncaps, (unsigned long)cap_bytes);
 			if (ncaps) {
@@ -847,56 +988,80 @@ int main(void)
 				printf(" Last chunk:\n ");
 				hex_line(cap_data[i], n);
 			}
+			col = 1; btn(29, &col, "[Stop and save]", KEY_B);
 			break;
-			case S_REPLAY: {
-				printf("\x1b[1;1H SAVED BEAMS   (B = back)\n A send   X rename   Y delete\n\n");
-				if (!nnames) printf(" (nothing saved yet)\n");
-				int first = fsel > 10 ? fsel - 10 : 0;
-				for (int i = first; i < nnames && i < first + 21; i++) {
-					char shown[NAME_LEN];
-					snprintf(shown, sizeof shown, "%s", names[i]);
+		case S_REPLAY: {
+			printf("\x1b[1;1H SAVED BEAMS  %.24s\n Tap a row to open or send it.\n\n", cur_dir[0] ? cur_dir : "(main folder)");
+			if (!nnames) printf(" (nothing saved yet)\n");
+			int first = (fsel / LIB_PER) * LIB_PER;
+			for (int i = first; i < nnames && i < first + LIB_PER; i++) {
+				char shown[NAME_LEN];
+				const char *kind = "rec";
+				snprintf(shown, sizeof shown, "%s", names[i]);
+				if (is_folder_entry(shown)) {
+					if (!strcmp(shown, "../")) { snprintf(shown, sizeof shown, "(up)"); kind = "back"; }
+					else { shown[strlen(shown) - 1] = 0; kind = "folder"; }
+				} else {
 					char *dot = strrchr(shown, '.');
-					const char *kind = !dot ? "rec" : !strcmp(dot, ".irk") ? "code" : !strcmp(dot, ".irl") ? "learned" : "rec";
-					if (dot) *dot = 0;
-					printf(" %c %-26.26s %s\n", i == fsel ? '>' : ' ', shown, kind);
+					if (dot) { kind = !strcmp(dot, ".irk") ? "code" : !strcmp(dot, ".irl") ? "learned" : "rec"; *dot = 0; }
 				}
-				break;
+				printf(" %c %-24.24s %-7s\n\n", i == fsel ? '>' : ' ', shown, kind);
 			}
+			list_row0 = 4; list_stride = 2; list_first = first;
+			list_count = nnames - first > LIB_PER ? LIB_PER : nnames - first;
+			col = 1; btn(25, &col, "[< Page]", KEY_LEFT); btn(25, &col, "[Page >]", KEY_RIGHT);
+			col = 1; btn(27, &col, "[Send]", KEY_A); btn(27, &col, "[Rename]", KEY_X);
+			btn(27, &col, del_pending == fsel ? "[Confirm delete]" : "[Delete]", KEY_Y);
+			col = 1; btn(29, &col, "[New folder]", KEY_L); btn(29, &col, "[Menu]", KEY_SELECT); btn(29, &col, "[Back]", KEY_B);
+			break;
+		}
 		case S_NEC:
 		case S_SIRC: {
 			Code *c = (scr == S_NEC) ? &nec : &sirc;
-			printf("\x1b[1;1H %s\n", scr == S_NEC ? "NEC SENDER" : "SONY SIRC-12 SENDER");
-			printf(" Left/Right field, Up/Down +-1, L/R +-16\n A = send, Y = save as...\n B = back\n\n");
-			printf(" %c Address: %02X\n %c Command: %02X\n", c->field ? ' ' : '>', c->addr, c->field ? '>' : ' ', c->cmd);
+			printf("\x1b[1;1H %s\n Tap Address or Command, then change it.\n\n", scr == S_NEC ? "NEC SENDER" : "SONY SIRC-12 SENDER");
+			printf(" %c Address: %02X\n\n %c Command: %02X\n", c->field ? ' ' : '>', c->addr, c->field ? '>' : ' ', c->cmd);
+			list_row0 = 4; list_stride = 2; list_count = 2; list_first = 0;
+			col = 1; btn(13, &col, "[-1]", KEY_DOWN); btn(13, &col, "[+1]", KEY_UP);
+			btn(13, &col, "[-16]", KEY_L); btn(13, &col, "[+16]", KEY_R);
+			col = 1; btn(27, &col, "[Send]", KEY_A); btn(27, &col, "[Save as...]", KEY_Y);
+			col = 1; btn(29, &col, "[Back]", KEY_B);
 			break;
 		}
-				case S_LEARN:
-			printf("\x1b[1;1H LEARN A REMOTE   (B = back)\n\n");
+		case S_LEARN:
+			printf("\x1b[1;1H LEARN A REMOTE\n\n");
 			if (lrn_active) {
 				printf(" Hold the remote close to the 3DS\n top-edge IR window and press ONE\n button.\n\n");
 				printf(" Polls: %lu  Hits: %lu  Marks: %lu\n\n", (unsigned long)lrn_polls, (unsigned long)lrn_hits, (unsigned long)lrn_n);
-				printf(" X = restart\n R = background receive: %s\n", lrn_rx ? "ON" : "off");
+				printf(" Background receive: %s\n", lrn_rx ? "ON" : "off");
+				col = 1; btn(27, &col, "[Restart]", KEY_X); btn(27, &col, "[Toggle receive]", KEY_R);
 			} else if (lrn_have) {
 				printf(" Captured %d timings (%lu marks)\n First: ", lrn_nt, (unsigned long)lrn_n);
 				for (int i = 0; i < lrn_nt && i < 6; i++) printf("%u ", lrn_t[i]);
-				printf("\n\n A = send test    Y = save as...\n X = capture again\n");
+				printf("\n");
+				col = 1; btn(27, &col, "[Send test]", KEY_A); btn(27, &col, "[Save as...]", KEY_Y); btn(27, &col, "[Again]", KEY_X);
 			} else {
-				printf(" Nothing captured.\n X = try again\n");
+				printf(" Nothing captured.\n");
+				col = 1; btn(27, &col, "[Try again]", KEY_X);
 			}
+			col = 1; btn(29, &col, "[Back]", KEY_B);
 			break;
 		case S_TEST:
-			printf("\x1b[1;1H CARRIER TEST   (hold A, B = back)\n\n");
-			printf(" Pattern: %s  (X = switch)\n", test_pat ? "solid pulses (brightest)" : "36 kHz carrier");
+			printf("\x1b[1;1H CARRIER TEST   (hold the button)\n\n");
+			printf(" Pattern: %s\n", test_pat ? "solid pulses (brightest)" : "36 kHz carrier");
 			printf(" Sent: %lu   Last result: %08lX\n\n", (unsigned long)test_sent, (unsigned long)test_last);
 			printf(" The LED is invisible, but a phone\n camera shows it as a purple glow.\n");
+			col = 1; btn(20, &col, "[ HOLD TO SEND ]", KEY_A);
+			col = 1; btn(25, &col, "[Switch pattern]", KEY_X);
+			col = 1; btn(29, &col, "[Back]", KEY_B);
 			break;
 		case S_SETTINGS:
-			printf("\x1b[1;1H SETTINGS   (Up/Down, Left/Right, L/R x10)\n\n");
-			printf(" %c Bit-rate value : %u\n", setsel == 0 ? '>' : ' ', g_rate);
+			printf("\x1b[1;1H SETTINGS\n\n");
+			printf(" %c Bit-rate value : %u\n", '>', g_rate);
 			printf("\n Values 3-9 = 115200, 96000, 72000,\n 48000, 36000, 24000, 18000 baud.\n Carrier = baud / 2, so value 5 gives\n 36 kHz (closest to 38 kHz remotes).\n");
+			col = 1; btn(13, &col, "[-]", KEY_LEFT); btn(13, &col, "[+]", KEY_RIGHT);
+			col = 1; btn(29, &col, "[Back]", KEY_B);
 			break;
 		}
-
 		gfxFlushBuffers();
 		gfxSwapBuffers();
 		gspWaitForVBlank();

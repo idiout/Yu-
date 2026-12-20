@@ -10,7 +10,7 @@ Record and send infrared from the 3DS IR port, using libctru's `ir:USER` service
 |---|---|
 | Learn a remote | Polls the IR receive bit and measures the remote's burst and gap lengths, then replays them through the carrier sender. Press one button on the remote while the 3DS top-edge IR window faces it. A sends a test, Y saves it under a name (`.irl`). If Polls goes up but Hits stays at 0 while you press the remote, press R to turn on background receive and try again. |
 | Record raw bytes (advanced) | Captures the bytes the IR chip's serial decoder produces. Useful for other IrDA devices, but TV remotes will not replay from it. B stops and asks for a name (Cancel keeps the default name) and saves to `sdmc:/3ds/irbeam/<name>.irc`. |
-| Saved beams | Lists everything you've saved. A sends it, X renames it, Y (twice) deletes it. Recordings are replayed at the same bit rate they were captured at. |
+| Saved beams | Your library, with one level of folders (one per remote). Tap a row, or use Up/Down and A, to open a folder or send a beam. Rename, delete and New folder are on-screen buttons (X, Y and L on the buttons). Left/Right turn pages. |
 | Send NEC code | Builds a standard NEC frame (address, command) for TV, stereo and similar remotes. Y saves the code under a name. |
 | Send Sony SIRC-12 | Builds a 12-bit Sony frame, repeated 3 times. Y saves the code under a name. |
 | Carrier test | Sends a continuous ~38 kHz burst while A is held. |
@@ -56,6 +56,12 @@ One line of text: `IRL1 <count> <mark_us> <space_us> <mark_us> ...`, alternating
 ## Saved code format (`.irk`)
 
 One line of text, so you can also write them by hand: `IRK1 NEC 7 2`, `IRK1 SIRC 1 21` or `IRK1 SAMSUNG 7 2` (protocol, address, command in decimal). Ready-made Samsung TV beams are in `beams/samsung/`.
+
+## Folders and touch
+
+Folders are one level deep inside `sdmc:/3ds/irbeam/`, one per remote (for example `Living room TV`). The folder you are browsing in Saved beams is where new recordings, learned remotes and codes get saved. The top screen shows "Saving to". To save into a folder, open it in Saved beams, then press Select (the [Menu] button) to go back to the main menu without leaving the folder. B goes up one level, and from the main folder back to the menu. Delete works on empty folders only.
+
+The bottom screen is tappable: menu items and list rows respond to a tap, and each screen has on-screen buttons. In Carrier test, hold the HOLD TO SEND button. The physical buttons still work everywhere.
 
 ## Capture file format (`.irc`)
 
