@@ -32,12 +32,17 @@ static u32 *shmem = NULL;
 static bool ir_ok = false;
 static char status[120] = "Ready.";
 
-// settings (see README: the bit-rate formula is an assumption, check with a phone camera)
-static u8  g_rate  = 51;          // IRU_SetBitRate value; assumed baud = 4,000,000 / (value + 1)
+// settings
+static u8  g_rate  = 5;           // IRU_SetBitRate value 3..9 = 115200, 96000, 72000, 48000, 36000, 24000, 18000 baud
 static u8  g_flag  = 0;           // flag argument of the recv transfer (meaning not documented)
 static u16 g_chunk = 32;          // bytes per recv transfer
 
-static u32 baud_of(u8 v) { return 4000000u / ((u32)v + 1u); }
+// The IR chip only accepts values 3..9; baud = 1,152,000 / divisor (other values give error E0E10FED).
+static u32 baud_of(u8 v)
+{
+	static const u8 divisor[10] = { 0, 0, 0, 10, 12, 16, 24, 32, 48, 64 };
+	return (v >= 3 && v <= 9) ? 1152000u / divisor[v] : 72000u;
+}
 
 // capture storage
 static u32 cap_gap[MAX_CHUNKS];                 // idle microseconds before this chunk
@@ -50,10 +55,12 @@ static volatile bool rec_run = false, rec_active = false;
 static volatile Result rec_err = 0;
 static bool recv_stuck = false;
 
+static bool dirty = true;   // screens are redrawn only when something changed
 static void setstatus(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #include <stdarg.h>
 static void setstatus(const char *fmt, ...)
 {
+	dirty = true;
 	va_list ap;
 	va_start(ap, fmt);
 	vsnprintf(status, sizeof status, fmt, ap);
@@ -160,7 +167,7 @@ static bool load_cap(const char *name)
 	char magic[4]; u16 cnt = 0; int rate, flag;
 	bool ok = fread(magic, 1, 4, f) == 4 && !memcmp(magic, "IRC1", 4);
 	rate = fgetc(f); flag = fgetc(f);
-	ok = ok && rate >= 0 && flag >= 0 && fread(&cnt, 2, 1, f) == 1 && cnt <= MAX_CHUNKS;
+	ok = ok && rate >= 3 && rate <= 9 && flag >= 0 && fread(&cnt, 2, 1, f) == 1 && cnt <= MAX_CHUNKS;
 	u32 total = 0;
 	for (u32 k = 0; ok && k < cnt; k++) {
 		u32 gap; u16 len;
@@ -308,14 +315,13 @@ int main(void)
 
 	shmem = memalign(0x1000, SHMEM_SIZE);
 	if (shmem) {
-		Result r = iruInit(shmem, SHMEM_SIZE);
-		if (R_SUCCEEDED(r)) {
-			// Harmless if iruInit already did this; some libctru versions need it.
-			IRU_Initialize();
-			r = IRU_SetBitRate(g_rate);
-		}
+		Result r = iruInit(shmem, SHMEM_SIZE);   // also calls IRU_Initialize
 		ir_ok = R_SUCCEEDED(r);
-		if (!ir_ok) setstatus("IR init failed: %08lX", (unsigned long)r);
+		if (!ir_ok) setstatus("iruInit failed: %08lX", (unsigned long)r);
+		else {
+			r = IRU_SetBitRate(g_rate);
+			if (R_FAILED(r)) setstatus("SetBitRate failed: %08lX", (unsigned long)r);
+		}
 	} else {
 		setstatus("Out of memory.");
 	}
@@ -431,7 +437,7 @@ int main(void)
 				if (d) {
 					if (setsel == 0) {
 						int v = (int)g_rate + d;
-						g_rate = (u8)(v < 1 ? 1 : v > 255 ? 255 : v);
+						g_rate = (u8)(v < 3 ? 3 : v > 9 ? 9 : v);
 						if (ir_ok) { Result r = IRU_SetBitRate(g_rate);
 							if (R_FAILED(r)) setstatus("SetBitRate failed: %08lX", (unsigned long)r); }
 					} else if (setsel == 1) {
@@ -445,7 +451,13 @@ int main(void)
 			break;
 		}
 
-		// ---- draw
+		// ---- draw (only when something changed: the console is single-buffered and tears otherwise)
+		static u32 last_n = 0xFFFFFFFFu, last_b = 0xFFFFFFFFu;
+		if (kd || last_n != ncaps || last_b != cap_bytes) dirty = true;
+		last_n = ncaps; last_b = cap_bytes;
+		if (!dirty) { gspWaitForVBlank(); continue; }
+		dirty = false;
+		gspWaitForVBlank();
 		draw_top();
 		consoleSelect(&botScr);
 		consoleClear();
@@ -487,7 +499,7 @@ int main(void)
 			printf(" %c Bit-rate value : %u\n", setsel == 0 ? '>' : ' ', g_rate);
 			printf(" %c Recv flag      : %u\n", setsel == 1 ? '>' : ' ', g_flag);
 			printf(" %c Recv chunk     : %u\n", setsel == 2 ? '>' : ' ', g_chunk);
-			printf("\n For ~38 kHz carrier the baud should\n be ~76000 (value ~51 if baud =\n 4,000,000/(value+1)).\n");
+			printf("\n Values 3-9 = 115200, 96000, 72000,\n 48000, 36000, 24000, 18000 baud.\n Carrier = baud / 2, so value 5 gives\n 36 kHz (closest to 38 kHz remotes).\n");
 			break;
 		}
 

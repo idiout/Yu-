@@ -19,13 +19,13 @@ Record and send infrared from the 3DS IR port, using libctru's `ir:USER` service
 
 The 3DS IR port is an **IrDA-style serial transceiver** (UART bytes over IR), not a TV-remote sensor or an IR blaster.
 
-- **Sending remote codes (NEC and Sony)** works by faking a carrier. A byte `0x55` at 8N1 alternates every bit, so the LED toggles at half the baud rate. At about 76,000 baud that is about 38 kHz. Marks are sent as `0x55` and spaces as `0xFF`. Timing resolution is one byte time, about 130 µs, which is fine for NEC and Sony.
+- **Sending remote codes (NEC and Sony)** works by faking a carrier. A byte `0x55` at 8N1 alternates every bit, so the LED toggles at half the baud rate. The chip only accepts bit-rate values 3 to 9 (115,200 down to 18,000 baud). Value 5 (72,000 baud, the default) gives a 36 kHz carrier, a little under the usual 38 kHz, so expect reduced range. Marks are sent as `0x55` and spaces as `0xFF`. Timing resolution is one byte time, about 130 µs, which is fine for NEC and Sony.
 - **Recording** can only see what the transceiver and UART hand over. The transceiver has no 38 kHz demodulating filter, so a remote's bursts come through as bytes at whatever bit rate you chose. Replaying them at the same rate often approximates the original, but it is not guaranteed to work. Capturing and replaying 3DS-to-3DS or other IrDA traffic is the most reliable use.
 - The LED is weak and short-range. Hold the 3DS within about 1 m of the target.
 
 ## Things to verify on a real console
 
-1. **Bit-rate formula.** I assumed `baud = 4,000,000 / (value + 1)`, so value 51 gives about 76.9 kbaud and a carrier of about 38.5 kHz. This is not confirmed. If it is wrong, change the value in Settings. Check with the Carrier test: a camera can't measure frequency, but a TV or soundbar will only respond to NEC codes when the carrier is close to 38 kHz.
+1. **Bit rate.** Verified against 3dbrew: valid values are 3 to 9 (baud = 1,152,000 / divisor). Anything else fails with error `E0E10FED`. Value 5 is the best fit for TV remotes; try 4 (48 kHz carrier) or 6 (24 kHz) only for experiments.
 2. **Seeing the LED.** Most phone cameras show the IR LED as a purple or white glow. Use Carrier test to confirm it transmits.
 3. **Receive flag and chunk size.** The `flag` argument of the receive transfer is undocumented. A transfer completes when `chunk` bytes have arrived, so a short burst may not show up until more data comes. Try a small chunk (8 to 32). If nothing arrives, try flag 1.
 4. **Stopping a recording.** A blocked receive cannot be cancelled directly. The app restarts the IR session to free it. If that fails it says "recv is stuck" and you have to restart the app to record again. Sending still works.
