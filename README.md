@@ -13,7 +13,7 @@ Record and send infrared from the 3DS IR port, using libctru's `ir:USER` service
 | Send NEC code | Builds a standard NEC frame (address, command) for TV, stereo and similar remotes. Y saves the code under a name. |
 | Send Sony SIRC-12 | Builds a 12-bit Sony frame, repeated 3 times. Y saves the code under a name. |
 | Carrier test | Sends a continuous ~38 kHz burst while A is held. |
-| Settings | Bit-rate value, receive flag, receive chunk size. |
+| Settings | Bit-rate value (3 to 9). |
 
 ## Hardware limits you should know about
 
@@ -27,8 +27,8 @@ The 3DS IR port is an **IrDA-style serial transceiver** (UART bytes over IR), no
 
 1. **Bit rate.** Verified against 3dbrew: valid values are 3 to 9 (baud = 1,152,000 / divisor). Anything else fails with error `E0E10FED`. Value 5 is the best fit for TV remotes; try 4 (48 kHz carrier) or 6 (24 kHz) only for experiments.
 2. **Seeing the LED.** Most phone cameras show the IR LED as a purple or white glow. Use Carrier test to confirm it transmits.
-3. **Receive flag and chunk size.** The `flag` argument of the receive transfer is undocumented. A transfer completes when `chunk` bytes have arrived, so a short burst may not show up until more data comes. Try a small chunk (8 to 32). If nothing arrives, try flag 1.
-4. **Stopping a recording.** A blocked receive cannot be cancelled directly. The app restarts the IR session to free it. If that fails it says "recv is stuck" and you have to restart the app to record again. Sending still works.
+3. **Recording mode.** Recording uses the IR module's variable-length receive: it streams bytes into a ring buffer, and the app polls the byte counter every millisecond. Bytes that arrive close together become one chunk, and a pause of more than 3 ms starts a new one. The app restarts the receive when the module signals an idle timeout or a transfer error, so recording keeps going.
+4. **Stopping a recording.** B cancels the receive through `WaitRecvTransfer`. If that ever fails the app says "recv is stuck" and you have to restart it to record again.
 
 ## Build
 

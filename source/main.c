@@ -19,8 +19,8 @@
 #include <sys/stat.h>
 
 #define SHMEM_SIZE   0x1000
-#define MAX_CHUNK    256          // max bytes per recv chunk
-#define MAX_CHUNKS   1024         // max chunks per capture
+#define MAX_CHUNK    1024         // max bytes per chunk (one burst)
+#define MAX_CHUNKS   256          // max chunks per capture
 #define CAP_DIR      "sdmc:/3ds/irbeam"
 #define BURST_BYTE   0x55         // 8N1 frame = 0101010101 -> carrier at baud/2
 #define IDLE_BYTE    0xFF         // no carrier (one short start-bit blip per byte)
@@ -36,8 +36,7 @@ static char status[120] = "Ready.";
 
 // settings
 static u8  g_rate  = 5;           // IRU_SetBitRate value 3..9 = 115200, 96000, 72000, 48000, 36000, 24000, 18000 baud
-static u8  g_flag  = 0;           // flag argument of the recv transfer (meaning not documented)
-static u16 g_chunk = 32;          // bytes per recv transfer
+static u8  g_flag  = 1;           // saved in capture files; recording always uses variable-length mode
 
 // The IR chip only accepts values 3..9; baud = 1,152,000 / divisor (other values give error E0E10FED).
 static u32 baud_of(u8 v)
@@ -71,33 +70,89 @@ static void setstatus(const char *fmt, ...)
 
 // ---------------------------------------------------------------- recording
 
+// IR receive runs in "variable length" mode (flag 1): the IR module keeps writing into a ring
+// buffer at the start of the shared memory while a byte counter grows. A fixed-length receive
+// only completes once that many bytes have arrived, so a short remote burst would never show up.
+#define RING_SIZE  0x400
+#define IDLE_US    3000        // a pause longer than this starts a new chunk
+
+static u64 last_tick;
+
+// IRU:GetRecvTransferCount (libctru has no wrapper): total bytes received so far
+static Result iru_recv_count(u32 *count)
+{
+	u32 *cb = getThreadCommandBuffer();
+	cb[0] = 0x00070000;
+	Result r = svcSendSyncRequest(iruGetServHandle());
+	if (R_FAILED(r)) return r;
+	*count = cb[2];
+	return (Result)cb[1];
+}
+
+// Append bytes to the current chunk, or start a new chunk after a pause.
+static void store_bytes(const u8 *b, u32 n, u64 now)
+{
+	while (n) {
+		u64 idle = (now - last_tick) * 1000000ULL / SYSCLOCK_ARM11;
+		if (ncaps == 0 || idle > IDLE_US || cap_len[ncaps - 1] >= MAX_CHUNK) {
+			if (ncaps >= MAX_CHUNKS) return;
+			u32 i = ncaps;
+			if (idle > 60000000ULL) idle = 60000000ULL;
+			cap_gap[i] = (i == 0 || idle <= IDLE_US) ? 0 : (u32)idle;
+			cap_len[i] = 0;
+			ncaps = i + 1;
+		}
+		u32 i = ncaps - 1;
+		u32 take = MAX_CHUNK - cap_len[i];
+		if (take > n) take = n;
+		memcpy(cap_data[i] + cap_len[i], b, take);
+		cap_len[i] += (u16)take;
+		cap_bytes += take;
+		b += take; n -= take;
+		last_tick = now;
+	}
+}
+
+// Copy bytes [from, to) of the receive stream out of the ring buffer.
+static void harvest(u32 from, u32 to)
+{
+	if (to - from > RING_SIZE) from = to - RING_SIZE;      // overflowed: oldest bytes are lost
+	const volatile u8 *ring = (const volatile u8 *)shmem;
+	u8 tmp[RING_SIZE];
+	for (u32 i = from; i < to; i++) tmp[i - from] = ring[i % RING_SIZE];
+	store_bytes(tmp, to - from, svcGetSystemTick());
+}
+
 static void rec_thread(void *arg)
 {
 	(void)arg;
-	u8 buf[MAX_CHUNK];
-	u64 last = svcGetSystemTick();
+	Handle ev = 0;
+	u32 seen = 0, fin = 0;
+	IRU_GetRecvFinishedEvent(&ev);
+	Result r = IRU_StartRecvTransfer(RING_SIZE, 1);
+	if (R_FAILED(r)) { rec_err = r; rec_active = false; return; }
+	iru_recv_count(&seen);
+	last_tick = svcGetSystemTick();
 
 	while (rec_run) {
-		u32 got = 0;
-		Result r = iruRecvData(buf, g_chunk, g_flag, &got, true);
-		u64 now = svcGetSystemTick();
+		u32 count = 0;
+		r = iru_recv_count(&count);
 		if (R_FAILED(r)) { rec_err = r; break; }
-		if (got > g_chunk) got = g_chunk;
+		if (count > seen) { harvest(seen, count); seen = count; }
 
-		if (got && rec_run && ncaps < MAX_CHUNKS) {
-			u32 i = ncaps;
-			u64 delta = (now - last) * 1000000ULL / SYSCLOCK_ARM11;
-			u64 dur   = (u64)got * 10ULL * 1000000ULL / baud_of(g_rate);
-			u64 gap   = (i == 0 || delta <= dur) ? 0 : delta - dur;
-			if (gap > 60000000ULL) gap = 60000000ULL;
-			cap_gap[i] = (u32)gap;
-			cap_len[i] = (u16)got;
-			memcpy(cap_data[i], buf, got);
-			cap_bytes += got;
-			ncaps = i + 1;
+		// The event fires on an idle timeout or a transfer error: restart so recording goes on.
+		if (ev && svcWaitSynchronization(ev, 0) == 0) {
+			svcClearEvent(ev);
+			if (R_SUCCEEDED(IRU_WaitRecvTransfer(&fin)) && fin > seen) harvest(seen, fin);
+			r = IRU_StartRecvTransfer(RING_SIZE, 1);
+			if (R_FAILED(r)) { rec_err = r; break; }
+			seen = 0;
+			iru_recv_count(&seen);
 		}
-		last = now;
+		svcSleepThread(1000000LL);
 	}
+	IRU_WaitRecvTransfer(&fin);     // cancel, so later sends and receives are allowed
+	if (ev) svcCloseHandle(ev);
 	rec_active = false;
 }
 
@@ -114,18 +169,10 @@ static void rec_begin(void)
 	}
 }
 
-// Stop recording. A pending blocking recv cannot be cancelled directly, so if it does not
-// return by itself we bounce the IR session to knock it loose.
 static void rec_end(void)
 {
 	rec_run = false;
-	for (int i = 0; i < 50 && rec_active; i++) svcSleepThread(10000000LL);
-	if (rec_active) {
-		IRU_Shutdown();
-		IRU_Initialize();
-		IRU_SetBitRate(g_rate);
-		for (int i = 0; i < 50 && rec_active; i++) svcSleepThread(10000000LL);
-	}
+	for (int i = 0; i < 200 && rec_active; i++) svcSleepThread(10000000LL);
 	if (rec_active) recv_stuck = true;
 }
 
@@ -399,7 +446,6 @@ static void draw_top(void)
 	printf(" IR service : %s\n", ir_ok ? "ready" : "NOT AVAILABLE");
 	printf(" Bit rate   : value %u (~%lu baud)\n", g_rate, (unsigned long)baud_of(g_rate));
 	printf(" Carrier    : ~%.1f kHz\n", (double)baud_of(g_rate) / 2000.0);
-	printf(" Recv       : chunk %u bytes, flag %u\n", g_chunk, g_flag);
 	printf(" Capture    : %lu chunks / %lu bytes\n", (unsigned long)ncaps, (unsigned long)cap_bytes);
 	printf("\n %s\n", status);
 	if (recv_stuck) printf("\n Recv is stuck: restart the app to record.\n");
@@ -578,8 +624,6 @@ int main(void)
 
 		case S_SETTINGS:
 			if (kd & KEY_B) { scr = S_MENU; break; }
-			if (kd & KEY_DOWN) setsel = (setsel + 1) % 3;
-			if (kd & KEY_UP)   setsel = (setsel + 2) % 3;
 			{
 				int d = ((kd & KEY_RIGHT) ? 1 : 0) - ((kd & KEY_LEFT) ? 1 : 0);
 				if (kd & KEY_R) d = 10;
@@ -590,11 +634,6 @@ int main(void)
 						g_rate = (u8)(v < 3 ? 3 : v > 9 ? 9 : v);
 						if (ir_ok) { Result r = IRU_SetBitRate(g_rate);
 							if (R_FAILED(r)) setstatus("SetBitRate failed: %08lX", (unsigned long)r); }
-					} else if (setsel == 1) {
-						g_flag ^= 1;
-					} else {
-						int v = (int)g_chunk + d * 8;
-						g_chunk = (u16)(v < 8 ? 8 : v > MAX_CHUNK ? MAX_CHUNK : v);
 					}
 				}
 			}
@@ -618,7 +657,7 @@ int main(void)
 			break;
 		case S_RECORD:
 			printf("\x1b[1;1H RECORDING   (B = stop & save)\n\n");
-			printf(" Point the remote at the 3DS IR window\n and press a button.\n\n");
+			printf(" Point the remote at the 3DS IR window\n and press a button. Chunks appear\n here when bytes arrive.\n\n");
 			printf(" Chunks: %lu   Bytes: %lu\n\n", (unsigned long)ncaps, (unsigned long)cap_bytes);
 			if (ncaps) {
 				u32 i = ncaps - 1; int n = cap_len[i] > 12 ? 12 : cap_len[i];
@@ -656,8 +695,6 @@ int main(void)
 		case S_SETTINGS:
 			printf("\x1b[1;1H SETTINGS   (Up/Down, Left/Right, L/R x10)\n\n");
 			printf(" %c Bit-rate value : %u\n", setsel == 0 ? '>' : ' ', g_rate);
-			printf(" %c Recv flag      : %u\n", setsel == 1 ? '>' : ' ', g_flag);
-			printf(" %c Recv chunk     : %u\n", setsel == 2 ? '>' : ' ', g_chunk);
 			printf("\n Values 3-9 = 115200, 96000, 72000,\n 48000, 36000, 24000, 18000 baud.\n Carrier = baud / 2, so value 5 gives\n 36 kHz (closest to 38 kHz remotes).\n");
 			break;
 		}
